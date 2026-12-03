@@ -687,3 +687,42 @@ sed 指到 ps0。另外：**`ps-verify.sh` 硬编码扫 g1**，构造场景在�
    经 glob）偶发返回空、随后又能取到。**定位伪 fs 行为要多次采样**，单次空结果
    不代表功能有问题（本次差点误判成"状态判定在 MI 6 上失效"）。单层/多层 glob、
    `-f`/`-e`/`-s` 测试、`ls` 路径经实测均正常。
+
+## 十七、冷启动闪屏修复（2026-12-04）
+
+**现象**：冷启动"闪一下"。抓帧复盘（小米 12S / HyperOS / Android 16）：
+
+- 修改前：桌面图标（绿色机器人 legacy PNG）被系统当作 splash 图标 → App 自己的
+  启动页（SD 卡矢量 + 文字 + 转圈，仅在 Root 检测的几百毫秒内露脸）→ 主界面。
+  两套完全不同的视觉 + 中间帧只出现一两帧，就是"闪一下"的来源。
+- 根因：`targetSdk 34` 使 Android 12+ 自动绘制系统 splash，而项目
+  **零 `windowSplashScreen*` 配置**（默认用 `android:icon`）；同时
+  `SplashActivity` 首帧视觉与系统 splash 不连续。
+
+**方案**（`androidx.core:core-splashscreen:1.0.1`）：
+
+- 新增 `Theme.PhoneStick.Splash`（parent `Theme.SplashScreen`）：
+  `windowSplashScreenBackground=@color/md_theme_surface`、
+  `windowSplashScreenAnimatedIcon=@drawable/ic_splash_logo`（与启动页同一
+  SD 卡矢量，颜色烘焙为 `md_theme_primary`，随夜间模式解析）、
+  `postSplashScreenTheme=@style/Theme.PhoneStick`。仅 `SplashActivity` 应用。
+- `SplashActivity`：`installSplashScreen()`（**必须早于 setContentView**——
+  源码确认它会同步 `setTheme(postSplashScreenTheme)`，Material 组件依赖这个
+  时序才能安全 inflate）+ `setKeepOnScreenCondition { !rootChecked }`：
+  Root 检测期间系统 splash 挂起；检测完有 Root 直接 `startActivity+finish`，
+  **正常路径不再出现第二个启动画面**；无 Root 先切到 Root Guard 再放行首帧。
+
+**验证（小米 12S，release 包逐帧截图对比）**：
+
+| 项 | 结果 |
+|---|---|
+| 修改前基线 | 系统 splash 用绿色机器人图标 → 主界面（中间夹启动页） |
+| 修改后 | 系统 splash 直接用主色 SD 卡图标 → 直接主界面，无中间帧 |
+| 夜间模式 | 深色底 #111315 + 浅蓝图标（#8ECDFF）→ 深色主界面，一致 |
+| JVM 单测 | 16/16 |
+| APK 体积 | 2,649,101 → 2,667,047（+18KB，库开销） |
+
+注：`installSplashScreen()` 的时序来自 core-splashscreen 1.0.1 源码核对
+（`SplashScreen.kt`：`Impl.install()` / `Impl31.install()` 均调用
+`setPostSplashScreenTheme` → `activity.setTheme`；`setKeepOnScreenCondition`
+在 pre-31/31+ 都通过内容视图 `OnPreDrawListener` 挂起首帧）。
